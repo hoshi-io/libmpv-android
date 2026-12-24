@@ -1,0 +1,78 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index ea9362b..9042af8 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -32,6 +32,7 @@
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
++#include "libavutil/time.h"
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+@@ -45,6 +46,9 @@
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
+ 
++/* How long the codec may neither take input nor return output. */
++#define STALL_TIMEOUT_US 2000000
++
+ typedef struct MediaCodecH264DecContext {
+ 
+     AVClass *avclass;
+@@ -59,6 +63,8 @@ typedef struct MediaCodecH264DecContext {
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++
++    int64_t stall_start;
+ } MediaCodecH264DecContext;
+ 
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -502,8 +508,10 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ 
+     /* poll for new frame */
+     ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
+-    if (ret != AVERROR(EAGAIN))
++    if (ret != AVERROR(EAGAIN)) {
++        s->stall_start = 0;
+         return ret;
++    }
+ 
+     /* feed decoder */
+     while (1) {
+@@ -519,10 +527,25 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+                  * return EAGAIN, which violate the design.
+                  */
+                 if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
+-                    ret == AVERROR(EAGAIN))
++                    ret == AVERROR(EAGAIN)) {
++                    /* A stuck codec would keep us here forever. The start time
++                     * is kept after failing, so the next calls fail at once. */
++                    int64_t now = av_gettime_relative();
++                    if (!s->stall_start)
++                        s->stall_start = now;
++                    if (now - s->stall_start > STALL_TIMEOUT_US) {
++                        av_log(avctx, AV_LOG_ERROR, "MediaCodec is stuck, giving up\n");
++                        return AVERROR_EXTERNAL;
++                    }
++                    /* No frames yet: the wait above returns immediately. */
++                    if (!s->ctx->output_buffer_count)
++                        av_usleep(1000);
+                     continue;
++                }
++                s->stall_start = 0;
+                 return ret;
+             }
++            s->stall_start = 0;
+             s->ctx->current_input_buffer = index;
+         }
+ 
+@@ -574,6 +597,7 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
+     MediaCodecH264DecContext *s = avctx->priv_data;
+ 
+     av_packet_unref(&s->buffered_pkt);
++    s->stall_start = 0;
+ 
+     ff_mediacodec_dec_flush(avctx, s->ctx);
+ }
